@@ -134,10 +134,12 @@ discover 需要已安装扩展的 expander。无对应扩展时告知用户：�
 
 ## 平台特殊处理（仅与通用流程不同的部分）
 
-- **小红书**：默认不抓评论。用户需要评论时加 `ONEFETCH_XHS_COMMENT_MODE='state+api'`（需 Cookie）。图片笔记正文为空时提示用户是否 OCR
-- **抖音**：需要 Cookie。通过抖音 AI 助手获取视频总结 + 文字版，支持短链接
-- **知乎**：问答无需 Cookie；专栏需要 Cookie。问答默认返回高赞 5 个回答
-- **B 站**：视频字幕需要 Cookie；专栏无需 Cookie。无 Cookie 时仍可获取标题/作者/简介
+- **小红书**：默认不抓评论（需要评论时加 `ONEFETCH_XHS_COMMENT_MODE='state+api'`，需 Cookie）。裸 `/explore/<id>` 易触发安全拦截，请尽量传 App 分享的 `xhslink.com` 或带 `xsec_token` 的完整链接。图片笔记可直接走免登录跨平台本地 OCR（`bash scripts/run_cli.sh ocr <图片URL>` 或设 `ONEFETCH_XHS_AUTO_OCR=1`）
+- **抖音**：**支持免登录**（分享页解析 + 本地优先 ASR 语音转文字，支持短链与图集）。若配置了抖音 Cookie 且需要抖音 AI 总结，仍优先复用抖音 AI 助手
+- **知乎**：问答与专栏均可能触发反爬验证；无 Cookie 时会自动尝试 `r.jina.ai` 只读兜底，若仍受限再配置 Cookie
+- **B 站**：专栏（含 `read/cv`）和短链 `b23.tv` 无需 Cookie；视频有 Cookie 时优先拉官方字幕，**无 Cookie 或无字幕时自动走 `yt-dlp` 免登录提取音频 + 本地优先 ASR 转文字**
+- **微信公众号**：无需 Cookie；若文章以嵌入视频为主，自动提取视频直链并转写语音补充到正文
+- **ASR / OCR 诊断**：运行 `bash scripts/run_cli.sh media-doctor` 查看当前系统（macOS / Windows / Linux）可用的本地与云端引擎
 
 各平台完整细节见 [references/SKILL_PLATFORMS.md](./references/SKILL_PLATFORMS.md)。
 

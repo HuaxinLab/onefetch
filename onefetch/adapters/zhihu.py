@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import json
-import re
 import asyncio
+import json
+import os
+import re
 from datetime import datetime, timedelta, timezone
 from html import unescape
 from urllib.parse import urlparse
@@ -102,10 +103,18 @@ class ZhihuAdapter(BaseAdapter):
                     author = self._extract_author_from_dom(tree)
 
         if self._is_challenge_or_login_page(final_url, body_text) and self._looks_like_challenge_payload(title, content):
-            raise RuntimeError(
-                "risk.blocked: zhihu challenge/login page intercepted; "
-                "正文不可用（可通过 setup_cookie.sh zhihu.com 配置 Cookie 后重试）"
-            )
+            if os.getenv("ONEFETCH_ZHIHU_READER_FALLBACK", "1").strip() != "0":
+                reader_title, reader_body = await self._fetch_via_reader_fallback(url)
+                if reader_body:
+                    title = reader_title or title
+                    content = reader_body
+                    render_mode = "jina_reader"
+                    metadata = {**metadata, "fallback_source": "r.jina.ai"}
+            if render_mode != "jina_reader":
+                raise RuntimeError(
+                    "risk.blocked: zhihu challenge/login page intercepted; "
+                    "正文不可用（可通过 setup_cookie.sh zhihu.com 配置 Cookie 后重试）"
+                )
 
         if title and title.endswith(" - 知乎"):
             title = title[: -len(" - 知乎")].strip()
@@ -581,6 +590,33 @@ class ZhihuAdapter(BaseAdapter):
             if name:
                 return name
         return None
+
+    async def _fetch_via_reader_fallback(self, url: str) -> tuple[str | None, str]:
+        """Cookie-less read-only fallback via r.jina.ai when Zhihu intercepts with anti-bot challenge."""
+        reader_url = "https://r.jina.ai/" + url.strip()
+        try:
+            async with create_async_client(
+                timeout=25,
+                follow_redirects=True,
+                headers={"Accept": "text/plain", "User-Agent": "Mozilla/5.0"},
+            ) as client:
+                resp = await client.get(reader_url)
+                if resp.status_code != 200:
+                    return None, ""
+                raw = resp.text or ""
+        except Exception:
+            return None, ""
+
+        title_match = re.search(r"^Title:\s*(.+)$", raw, re.MULTILINE)
+        parsed_title = title_match.group(1).strip() if title_match else None
+        marker = "Markdown Content:"
+        idx = raw.find(marker)
+        body = (raw[idx + len(marker) :] if idx >= 0 else raw).strip()
+        if not body or len(body) < 80:
+            return None, ""
+        if self._looks_like_challenge_payload(parsed_title, body):
+            return None, ""
+        return parsed_title, body[:60000]
 
     @staticmethod
     def _parse_epoch(value: object) -> datetime | None:

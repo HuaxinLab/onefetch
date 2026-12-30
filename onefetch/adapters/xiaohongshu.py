@@ -15,7 +15,14 @@ from onefetch.adapters.base import BaseAdapter, get_proxy_server
 from onefetch.credentials import get_cookie_for_domains
 from onefetch.http import create_async_client
 from onefetch.models import FeedComment, FeedEntry
+from onefetch.ocr import ocr_image_url
 from onefetch.router import normalize_url
+
+_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 class XiaohongshuAdapter(BaseAdapter):
@@ -29,10 +36,14 @@ class XiaohongshuAdapter(BaseAdapter):
         return "xiaohongshu.com" in domain or "xhslink.com" in domain
 
     async def crawl(self, url: str) -> FeedEntry:
+        cookie = self._load_cookie()
         headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; OneFetch/0.1)",
+            "User-Agent": _BROWSER_UA,
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": "https://www.xiaohongshu.com/",
         }
+        if cookie:
+            headers["Cookie"] = cookie
         async with create_async_client(timeout=30, follow_redirects=True, headers=headers) as client:
             response = await client.get(url)
             response.raise_for_status()
@@ -46,6 +57,13 @@ class XiaohongshuAdapter(BaseAdapter):
             body_text, final_url, state
         )
         canonical = normalize_url(metadata.get("canonical_url", canonical))
+
+        if "/404" in urlparse(final_url).path and not (content or "").strip():
+            metadata["xhs_blocked"] = True
+            content = (
+                "（小红书返回安全拦截/404 页：裸 /explore/<id> 链接通常需要带 xsec_token。"
+                "请直接粘贴 App 分享的 xhslink.com 短链或带 xsec_token 的完整链接，或配置小红书 Cookie 后重试。）"
+            )
 
         mode = self._comment_mode_flags()
         comments = state_comments if mode["state"] else []
@@ -71,6 +89,22 @@ class XiaohongshuAdapter(BaseAdapter):
         }
 
         images = self._extract_images(state, final_url)
+
+        # Optional local-first OCR for image-heavy notes (enabled when ONEFETCH_XHS_AUTO_OCR=1)
+        if images and os.getenv("ONEFETCH_XHS_AUTO_OCR", "0").strip() == "1":
+            ocr_blocks: list[str] = []
+            ocr_backend = ""
+            for idx, img_url in enumerate(images[:10], start=1):
+                res = await ocr_image_url(img_url, headers={"Referer": "https://www.xiaohongshu.com/"})
+                if res.text:
+                    ocr_backend = res.backend
+                    ocr_blocks.append(f"### 图片 {idx} OCR\n{res.text}")
+                elif res.backend in {"none", "off"}:
+                    break
+            if ocr_blocks:
+                content = ((content or "") + "\n\n## 图片文字识别（" + ocr_backend + "）\n\n" + "\n\n".join(ocr_blocks)).strip()
+                metadata["ocr_backend"] = ocr_backend
+                metadata["ocr_count"] = len(ocr_blocks)
 
         return FeedEntry(
             source_url=url,
@@ -327,7 +361,7 @@ class XiaohongshuAdapter(BaseAdapter):
         backoff_base = self._env_float("ONEFETCH_XHS_API_BACKOFF_SEC", default=1.0, min_value=0.1, max_value=10.0)
         risk_cooldown = self._env_int("ONEFETCH_XHS_API_RISK_COOLDOWN_SEC", default=900, min_value=30, max_value=86400)
         headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; OneFetch/0.1)",
+            "User-Agent": _BROWSER_UA,
             "Accept": "application/json, text/plain, */*",
             "Referer": canonical_url,
             "Cookie": cookie,
@@ -529,7 +563,7 @@ class XiaohongshuAdapter(BaseAdapter):
                 launch_args["proxy"] = {"server": proxy}
             browser = await playwright.chromium.launch(**launch_args)
             context = await browser.new_context(
-                user_agent="Mozilla/5.0 (compatible; OneFetch/0.1)",
+                user_agent=_BROWSER_UA,
                 locale="zh-CN",
             )
             if cookie_header:

@@ -125,6 +125,13 @@ def build_parser() -> argparse.ArgumentParser:
     images.add_argument("--download", default="", help="Download images to specified directory")
     images.add_argument("--project-root", default=".", help="Project root (default: current directory)")
 
+    ocr_cmd = sub.add_parser("ocr", help="Run cross-platform local-first OCR on image URLs or local files")
+    ocr_cmd.add_argument("inputs", nargs="+", help="Image URL(s) or local file path(s)")
+    ocr_cmd.add_argument("--json", action="store_true", help="Print JSON output")
+
+    media_doc = sub.add_parser("media-doctor", help="Check local ASR/OCR backends and media tools (yt-dlp/ffmpeg)")
+    media_doc.add_argument("--json", action="store_true", help="Print JSON output")
+
     plugin = sub.add_parser("plugin", help="Run independent plugins")
     plugin_sub = plugin.add_subparsers(dest="plugin_command", required=True)
 
@@ -1294,6 +1301,76 @@ async def _download_image(url: str, output_dir: Path, *, index: int) -> None:
     print(f"  saved: {path} ({len(data)} bytes)")
 
 
+async def run_ocr(args: argparse.Namespace) -> int:
+    from onefetch.ocr import ocr_image_file, ocr_image_url
+
+    results: list[dict[str, object]] = []
+    for item in args.inputs:
+        if item.startswith(("http://", "https://")):
+            res = await ocr_image_url(item)
+        else:
+            p = Path(item).expanduser()
+            if not p.is_file():
+                results.append({"input": item, "ok": False, "backend": "none", "text": "", "error": "file not found"})
+                continue
+            res = await ocr_image_file(p)
+        results.append(
+            {
+                "input": item,
+                "ok": bool(res.text) or not res.error,
+                "backend": res.backend,
+                "text": res.text,
+                "error": res.error,
+            }
+        )
+
+    if args.json:
+        print(json.dumps({"results": results}, ensure_ascii=False, indent=2))
+    else:
+        for idx, row in enumerate(results, start=1):
+            print(f"=== [{idx}] {row['input']} ({row['backend']}) ===")
+            if row["error"] and not row["text"]:
+                print(f"[error] {row['error']}")
+            else:
+                print(row["text"])
+            print()
+    return 0 if all(r["ok"] for r in results) else 1
+
+
+def run_media_doctor(args: argparse.Namespace) -> int:
+    import platform
+    import shutil
+    import sys
+    from onefetch.ocr import detect_ocr_backends, ocr_install_hint
+    from onefetch.transcribe import asr_install_hint, detect_asr_backends
+
+    report = {
+        "platform": sys.platform,
+        "arch": platform.machine(),
+        "tools": {
+            "yt-dlp": shutil.which("yt-dlp") or "",
+            "ffmpeg": shutil.which("ffmpeg") or "",
+        },
+        "asr_backends": detect_asr_backends(),
+        "ocr_backends": detect_ocr_backends(),
+        "asr_hint": "" if detect_asr_backends() else asr_install_hint(),
+        "ocr_hint": "" if detect_ocr_backends() else ocr_install_hint(),
+    }
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"Platform: {report['platform']} ({report['arch']})")
+        print(f"yt-dlp:   {report['tools']['yt-dlp'] or 'MISSING'}")
+        print(f"ffmpeg:   {report['tools']['ffmpeg'] or 'MISSING'}")
+        print(f"ASR:      {[b['id'] for b in report['asr_backends']] or 'NONE'}")
+        if report["asr_hint"]:
+            print(f"  hint:   {report['asr_hint']}")
+        print(f"OCR:      {[b['id'] for b in report['ocr_backends']] or 'NONE'}")
+        if report["ocr_hint"]:
+            print(f"  hint:   {report['ocr_hint']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1302,6 +1379,10 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(run_ingest(args))
     if args.command == "images":
         return asyncio.run(run_images(args))
+    if args.command == "ocr":
+        return asyncio.run(run_ocr(args))
+    if args.command == "media-doctor":
+        return run_media_doctor(args)
     if args.command == "cache-backfill":
         return run_cache_backfill(args)
     if args.command == "plugin":

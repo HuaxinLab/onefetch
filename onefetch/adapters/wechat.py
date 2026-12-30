@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import html as htmlmod
+import os
 import re
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -11,6 +13,12 @@ from onefetch.adapters.base import BaseAdapter, get_proxy_server, node_to_text
 from onefetch.http import create_async_client
 from onefetch.models import FeedEntry
 from onefetch.router import normalize_url
+from onefetch.transcribe import transcribe_url
+
+_WECHAT_FIELD_RE = re.compile(
+    r"""["']?(\w+)["']?\s*:\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|(-?\d+(?:\.\d+)?))"""
+)
+_WECHAT_STEM_RE = re.compile(r"/([^/?#]+?)\.f(\d+)\.mp4", re.I)
 
 
 class WechatAdapter(BaseAdapter):
@@ -55,6 +63,27 @@ class WechatAdapter(BaseAdapter):
                     "WeChat page requires browser rendering but Playwright is not installed."
                 )
 
+        # Extract embedded WeChat article videos (mpvideo.qpic.cn) for optional ASR
+        embedded_videos = self._extract_embedded_videos(body_text)
+        video_transcripts: list[str] = []
+        want_video_asr = os.getenv("ONEFETCH_WECHAT_VIDEO_ASR", "auto").strip().lower()
+        should_transcribe = embedded_videos and (
+            want_video_asr == "1"
+            or (want_video_asr == "auto" and len((content or "").strip()) < 300)
+        )
+        if should_transcribe:
+            dl_headers = {"Referer": "https://mp.weixin.qq.com/"}
+            for idx, v_url in enumerate(embedded_videos[:3], start=1):
+                res = await transcribe_url(v_url, use_ytdlp=False, headers=dl_headers)
+                if res.text:
+                    label = f"文章内嵌视频 {idx} 语音转文字（{res.backend}）：" if len(embedded_videos) > 1 else f"文章内嵌视频语音转文字（{res.backend}）："
+                    video_transcripts.append(f"{label}\n{res.text}")
+                elif res.backend in {"none", "off"}:
+                    break
+
+        if video_transcripts:
+            content = ((content + "\n\n") if content else "") + "\n\n".join(video_transcripts)
+
         return FeedEntry(
             source_url=url,
             canonical_url=canonical,
@@ -71,6 +100,8 @@ class WechatAdapter(BaseAdapter):
                 "render_mode": mode,
                 "browser": browser_status,
                 "cleanup": cleanup_info,
+                "embedded_videos_count": len(embedded_videos),
+                "video_transcribed_count": len(video_transcripts),
             },
         )
 
@@ -268,6 +299,63 @@ class WechatAdapter(BaseAdapter):
             compact.append(line)
 
         return "\n\n".join(compact).strip(), {"removed_lines": removed, "kept_lines": len(compact)}
+
+    @staticmethod
+    def _unescape_js(s: str) -> str:
+        s = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
+        s = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), s)
+        s = re.sub(r"\\(.)", r"\1", s)
+        for _ in range(2):
+            s = htmlmod.unescape(s)
+        return s
+
+    @classmethod
+    def _extract_embedded_videos(cls, raw_html: str) -> list[str]:
+        """Extract one direct mp4 URL per embedded WeChat article video (preferring compact H.264 for ASR)."""
+        if "format_id" not in (raw_html or ""):
+            return []
+        by_stem: dict[str, list[tuple[int, int, str]]] = {}
+        pos = 0
+        marker = "format_id"
+        while True:
+            i = raw_html.find(marker, pos)
+            if i < 0:
+                break
+            a = raw_html.rfind("{", 0, i)
+            b = raw_html.find("}", i)
+            pos = i + len(marker)
+            if a < 0 or b < 0 or "}" in raw_html[a:i] or (b - a) > 4000:
+                continue
+            obj = raw_html[a : b + 1]
+            pos = max(pos, b)
+            fields: dict[str, str] = {}
+            for m in _WECHAT_FIELD_RE.finditer(obj):
+                k = m.group(1)
+                if k in fields:
+                    continue
+                if m.group(4) is not None:
+                    fields[k] = m.group(4)
+                else:
+                    fields[k] = cls._unescape_js(m.group(2) if m.group(2) is not None else m.group(3))
+            url = (fields.get("url") or "").strip()
+            if ".mp4" not in url or not url.startswith("http"):
+                continue
+            sm = _WECHAT_STEM_RE.search(url)
+            stem = sm.group(1) if sm else url.split("?")[0]
+            fid = str(fields.get("format_id") or (sm.group(2) if sm else "0"))
+            is_hevc = 1 if fid.startswith("101") else 0
+            try:
+                size = int(float(fields.get("filesize") or 0))
+            except ValueError:
+                size = 0
+            by_stem.setdefault(stem, []).append((is_hevc, size or 10**12, url))
+
+        selected: list[str] = []
+        for items in by_stem.values():
+            # Prefer H.264 and smaller file size for faster audio extraction
+            items.sort(key=lambda x: (x[0], x[1]))
+            selected.append(items[0][2])
+        return selected
 
     @staticmethod
     def _parse_datetime(value: str | None) -> datetime | None:

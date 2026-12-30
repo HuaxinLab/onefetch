@@ -7,10 +7,10 @@
 | 平台 | 自动识别的 URL | 说明 | Cookie |
 |---|---|---|---|
 | 小红书 | `xiaohongshu.com`、`xhslink.com` | 笔记正文 + 可选评论 | 评论需要 |
-| 抖音 | `douyin.com/video/*`、`v.douyin.com` | 视频总结 + 完整文字版（通过抖音 AI 助手） | 需要 |
-| 微信公众号 | `mp.weixin.qq.com` | 文章正文 | 不需要 |
-| 知乎 | `zhuanlan.zhihu.com/p/*`、`zhihu.com/question/*` | 专栏文章、问答 | 专栏需要；问答不需要 |
-| B 站 | `bilibili.com/video/*`、`bilibili.com/opus/*` | 视频（AI 字幕）、专栏 | 字幕需要；专栏不需要 |
+| 抖音 | `douyin.com/video/*`、`douyin.com/note/*`、`v.douyin.com`、`iesdouyin.com` | 免登录分享页解析 + 本地优先 ASR（图集免登录）；有 Cookie 可选抖音 AI 助手 | 不需要（AI 助手可选） |
+| 微信公众号 | `mp.weixin.qq.com` | 文章正文 + 内嵌视频语音转写（正文过短或开启 `ONEFETCH_WECHAT_VIDEO_ASR=1` 时） | 不需要 |
+| 知乎 | `zhuanlan.zhihu.com/p/*`、`zhihu.com/question/*` | 专栏文章、问答（无 Cookie 遇拦截自动走 `r.jina.ai` 兜底） | 推荐（无 Cookie 自动兜底） |
+| B 站 | `bilibili.com/video/*`、`bilibili.com/opus/*`、`bilibili.com/read/cv*`、`b23.tv/*` | 视频（官方字幕优先，无 Cookie 自动 `yt-dlp` 抽音轨 + ASR）、专栏 | 不需要（官方字幕可选） |
 | 扩展站点 | 由已安装扩展定义（如 `b.geekbang.org`） | 专用解析，噪音更少 | 视站点而定 |
 | 通用网页 | 所有其他 URL | 自动去噪提取正文；SPA/JS 页面自动浏览器渲染 | 视站点而定 |
 
@@ -27,32 +27,25 @@ agent 不需要手动选择适配器，CLI 根据 URL 自动路由。短链（�
   ```
 - 评论需要 Cookie，未配置时引导用户配置
 
-### 图片内容识别（豆包 OCR）
+### 图片内容识别（跨平台本地优先 OCR，免 Cookie）
 
 很多小红书笔记的核心内容在图片中（图片里是文字），正文 `desc` 可能很短甚至为空。
 
-**判断时机：** 当 ingest 返回的 `full_body` 几乎为空（仅标题+标签）但有多张图片时，提示用户：
-「这篇笔记的内容主要在图片里，需要我解析图片中的文字吗？」
+**推荐方式（免登录、离线优先）**：
+```bash
+bash scripts/run_cli.sh ocr "<图片URL或本地路径>"
+```
+或在抓取小红书时开启自动 OCR：
+```bash
+ONEFETCH_XHS_AUTO_OCR=1 bash scripts/run_cli.sh ingest --present "<URL>"
+```
 
-**不要自动 OCR**，原因：
-- 图片可能很多（10+张），每张需要单独调用豆包 API
-- 使用用户个人账号 Cookie，需控制调用频率
-- 不是所有图片都包含文字（可能是纯配图）
+跨平台后端优先级：
+- **macOS**：系统原生 Apple Vision（`swift` 零安装）→ `rapidocr-onnxruntime` → `tesseract` → 云端 VLM API（`ONEFETCH_OCR_API_KEY`）
+- **Windows**：`rapidocr-onnxruntime` → 系统原生 WinRT OCR（PowerShell 零安装）→ `tesseract` → 云端 VLM API
+- **Linux**：`rapidocr-onnxruntime` → `tesseract` → 云端 VLM API
 
-**操作流程：**
-
-1. 用户确认后，逐张调用豆包 API 提取文字：
-   ```bash
-   .venv/bin/python scripts/doubao_chat.py "提取图片中的所有文字，保持排版结构：<图片URL>"
-   ```
-2. **串行调用，每张间隔 2-3 秒**，避免触发风控
-3. 将每张图片的 OCR 结果按顺序整合，呈现给用户
-4. 如果用户要求，可以 `cache-backfill` 回填到缓存
-
-**用户主动要求时也可以使用：** 用户说「帮我看看图片里写了什么」「解析图片内容」等。
-
-**Cookie 配置：** 豆包 API 需要登录态 Cookie。
-首次使用时引导用户配置：`bash scripts/setup_cookie.sh doubao.com`
+> 如仍希望用豆包 Cookie OCR，原有 `scripts/doubao_chat.py` 保持兼容可用。
 
 ---
 

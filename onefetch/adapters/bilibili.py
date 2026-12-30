@@ -12,9 +12,11 @@ from onefetch.credentials import get_cookie_for_domains
 from onefetch.http import create_async_client
 from onefetch.models import FeedEntry
 from onefetch.router import normalize_url
+from onefetch.transcribe import transcribe_url
 
 _BV_RE = re.compile(r"/(video|bangumi/play)/(BV[\w]+|ep\d+|ss\d+)")
-_OPUS_RE = re.compile(r"/opus/(\d+)")
+_OPUS_RE = re.compile(r"/(?:opus/\d+|read/cv\d+)")
+_SHORT_HOSTS = {"b23.tv", "bili2233.cn"}
 
 
 class BilibiliAdapter(BaseAdapter):
@@ -23,20 +25,31 @@ class BilibiliAdapter(BaseAdapter):
 
     def supports(self, url: str) -> bool:
         host = (urlparse(url).hostname or "").lower()
+        if host in _SHORT_HOSTS:
+            return True
         if not host.endswith("bilibili.com"):
             return False
         path = urlparse(url).path or "/"
         return bool(_BV_RE.search(path) or _OPUS_RE.search(path))
 
     async def crawl(self, url: str) -> FeedEntry:
-        path = urlparse(url).path or "/"
+        target_url = url
+        host = (urlparse(url).hostname or "").lower()
+        if host in _SHORT_HOSTS:
+            target_url = await self._resolve_short_url(url)
+        path = urlparse(target_url).path or "/"
         if _BV_RE.search(path):
-            return await self._crawl_video(url)
-        return await self._crawl_opus(url)
+            return await self._crawl_video(target_url, source_url=url)
+        return await self._crawl_opus(target_url, source_url=url)
+
+    async def _resolve_short_url(self, url: str) -> str:
+        async with create_async_client(timeout=15, follow_redirects=True, headers=self._request_headers()) as client:
+            resp = await client.get(url)
+            return str(resp.url)
 
     # ---- 视频页面 ----
 
-    async def _crawl_video(self, url: str) -> FeedEntry:
+    async def _crawl_video(self, url: str, *, source_url: str | None = None) -> FeedEntry:
         bvid = self._extract_bvid(url)
         if not bvid:
             raise RuntimeError(f"无法从 URL 提取 BV 号: {url}")
@@ -62,7 +75,7 @@ class BilibiliAdapter(BaseAdapter):
             published_at = datetime.fromtimestamp(published_ts, tz=timezone.utc) if published_ts else None
             cover = info.get("pic", "")
 
-            # 字幕
+            # 字幕（有 Cookie 或视频开放公开字幕时直接拿）
             subtitle_text = ""
             subtitle_source = "none"
             resp2 = await client.get(f"https://api.bilibili.com/x/player/wbi/v2?bvid={bvid}&cid={cid}")
@@ -81,14 +94,28 @@ class BilibiliAdapter(BaseAdapter):
                     lan = subtitles[0].get("lan_doc", "")
                     subtitle_source = f"ai-subtitle ({lan})" if subtitles[0].get("ai_type") else f"subtitle ({lan})"
 
+        # 无字幕时免登录兜底：yt-dlp 提取纯音频 + 本地优先 ASR 转文字
+        asr_note = ""
+        canonical = normalize_url(url)
+        if not subtitle_text:
+            asr_res = await transcribe_url(canonical, use_ytdlp=True)
+            if asr_res.text:
+                subtitle_text = asr_res.text
+                subtitle_source = f"asr:{asr_res.backend}"
+            elif asr_res.error:
+                asr_note = asr_res.error
+
         # 构建正文
         sections: list[str] = []
         if desc:
             sections.append(f"简介：\n{desc}")
         if subtitle_text:
-            sections.append(f"字幕全文：\n{subtitle_text}")
+            heading = f"语音转文字（{subtitle_source}）：" if subtitle_source.startswith("asr:") else "字幕全文："
+            sections.append(f"{heading}\n{subtitle_text}")
+        elif asr_note:
+            sections.append(f"（未获取到官方字幕，且免登录语音转写未执行：{asr_note}）")
         elif not cookie:
-            sections.append("（未获取到字幕，B 站字幕需要登录。可通过 setup_cookie.sh www.bilibili.com 配置 Cookie 后重试。）")
+            sections.append("（未获取到字幕，B 站官方字幕需要登录；也可安装本地 ASR 或配置 ONEFETCH_ASR_API_KEY 实现免登录转文字。）")
         else:
             sections.append("（该视频无字幕）")
         body = "\n\n".join(sections)
@@ -97,9 +124,8 @@ class BilibiliAdapter(BaseAdapter):
         if cover and cover.startswith("http"):
             images.append(cover)
 
-        canonical = normalize_url(url)
         return FeedEntry(
-            source_url=url,
+            source_url=source_url or url,
             canonical_url=canonical,
             crawler_id=self.id,
             title=title,
@@ -120,7 +146,7 @@ class BilibiliAdapter(BaseAdapter):
 
     # ---- 专栏/动态页面 ----
 
-    async def _crawl_opus(self, url: str) -> FeedEntry:
+    async def _crawl_opus(self, url: str, *, source_url: str | None = None) -> FeedEntry:
         cookie = self._load_cookie()
         request_headers = self._request_headers(cookie)
 
@@ -151,8 +177,11 @@ class BilibiliAdapter(BaseAdapter):
                 ]) or title
                 author = self._first_text(tree, ["//meta[@name='author']/@content"]) or author
 
-        # 精确提取文章内容区
-        content_nodes = tree.xpath("//div[contains(@class,'opus-module-content')]")
+        # 精确提取文章内容区（兼容 opus 和老专栏 read/cv）
+        content_nodes = (
+            tree.xpath("//div[contains(@class,'opus-module-content')]")
+            or tree.xpath("//div[contains(@class,'article-holder')]")
+        )
         if content_nodes:
             content, images = node_to_text(content_nodes[0], image_placeholders=True)
         else:
@@ -169,7 +198,7 @@ class BilibiliAdapter(BaseAdapter):
 
         canonical = normalize_url(final_url)
         return FeedEntry(
-            source_url=url,
+            source_url=source_url or url,
             canonical_url=canonical,
             crawler_id=self.id,
             title=title or "B 站内容",
